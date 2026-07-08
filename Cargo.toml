@@ -2,6 +2,12 @@
 name = "gliss"
 version = "0.1.0"
 edition = "2021"
+description = "Wayland overlay slider. Discrete values, continuous feel."
+license = "MIT"
+repository = "https://github.com/fajknli/gliss"
+readme = "README.md"
+keywords = ["wayland", "slider", "layer-shell", "overlay", "widget"]
+categories = ["command-line-utilities", "gui"]
 
 [dependencies]
 smithay-client-toolkit = { version = "0.19", default-features = false }
