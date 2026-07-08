@@ -1,0 +1,11 @@
+[package]
+name = "gliss"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+smithay-client-toolkit = { version = "0.19", default-features = false }
+wayland-client = "0.31"
+ctrlc = "3"
+cosmic-text = "0.12"
+fontdb = "0.16"
