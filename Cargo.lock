@@ -197,6 +197,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gliss"
+version = "0.1.0"
+dependencies = [
+ "cosmic-text",
+ "ctrlc",
+ "fontdb",
+ "smithay-client-toolkit",
+ "wayland-client",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.186"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -501,17 +512,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "ticker"
-version = "0.1.0"
-dependencies = [
- "cosmic-text",
- "ctrlc",
- "fontdb",
- "smithay-client-toolkit",
- "wayland-client",
 ]
 
 [[package]]
