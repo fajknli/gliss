@@ -206,6 +206,15 @@ pub struct Ticker {
     fill_color: u32,
     track_color: u32,
     bg_color: u32,
+    inotify_fd: i32,
+    file_path: Option<String>,
+    animating: bool,
+    anim_from: f64,
+    anim_to: f64,
+    anim_start: Instant,
+    anim_duration: Duration,
+    last_notify_val: f64,
+    last_notify_time: Instant,
 }
 
 delegate_compositor!(Ticker);
@@ -334,6 +343,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
                         if state.touchable {
                             if button == 0x110 {
                                 state.dragging = true;
+                                state.animating = false;
                                 state.last_input = Instant::now();
                                 state.update_value_from_pointer();
                             } else if button == 0x111 {
@@ -438,7 +448,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
 // ───────────────── Ticker 核心实现 ──────────────────────
 
 impl Ticker {
-    pub fn new(globals: &GlobalList, qh: &QueueHandle<Self>, config: Config, pipeline: Pipeline) -> Self {
+    pub fn new(globals: &GlobalList, qh: &QueueHandle<Self>, config: Config, pipeline: Pipeline, watch_file: Option<String>) -> Self {
         let registry = RegistryState::new(globals);
         let output_state = OutputState::new(globals, qh);
         let compositor = CompositorState::bind(globals, qh).expect("compositor");
@@ -501,6 +511,26 @@ impl Ticker {
             }
         }
 
+        // inotify 初始化
+        let mut inotify_fd = -1i32;
+        if let Some(path) = &watch_file {
+            unsafe {
+                let fd = libc::inotify_init1(libc::IN_NONBLOCK);
+                if fd >= 0 {
+                    if let Ok(cpath) = std::ffi::CString::new(path.as_str()) {
+                        let wd = libc::inotify_add_watch(fd, cpath.as_ptr(), libc::IN_MODIFY);
+                        if wd >= 0 {
+                            inotify_fd = fd;
+                        } else {
+                            libc::close(fd);
+                        }
+                    } else {
+                        libc::close(fd);
+                    }
+                }
+            }
+        }
+
         Self {
             registry, output_state, compositor, shm, seat,
             pointer: None,
@@ -538,10 +568,48 @@ impl Ticker {
             label_pixels,
             label_width,
             scale,
+            inotify_fd,
+            file_path: watch_file,
+            animating: false,
+            anim_from: 0.0,
+            anim_to: 0.0,
+            anim_start: Instant::now(),
+            anim_duration: Duration::ZERO,
+            last_notify_val: 0.0,
+            last_notify_time: Instant::now(),
         }
     }
 
     pub fn process(&mut self) {
+        if self.animating {
+            let elapsed = self.anim_start.elapsed().as_secs_f64();
+            let total = self.anim_duration.as_secs_f64();
+
+            if total > 0.001 {
+                let t = (elapsed / total).clamp(0.0, 1.0);
+                let current = self.anim_from + (self.anim_to - self.anim_from) * t;
+                let clamped = current.clamp(self.min_val, self.max_val);
+
+                self.value = clamped;
+                self.pipeline.current_value = clamped;
+            }
+
+            let range = self.max_val - self.min_val;
+            if range > 0.0 {
+                self.visual_ratio = reverse_curve(
+                    (self.value - self.min_val) / range,
+                    &self.curve_type
+                );
+            }
+            self.dirty = true;
+
+            if elapsed >= total {
+                self.animating = false;
+                self.value = self.anim_to;
+                self.pipeline.current_value = self.anim_to;
+            }
+        }
+
         self.pipeline.flush_pending();
         if self.dirty {
             self.render();
@@ -711,6 +779,67 @@ impl Ticker {
         }
 
         self.dirty = true;
+    }
+
+    pub fn get_inotify_fd(&self) -> i32 {
+        self.inotify_fd
+    }
+
+    pub fn handle_inotify_event(&mut self) {
+        if self.dragging || self.right_dragging {
+            let mut buf = [0u8; 4096];
+            unsafe { libc::read(self.inotify_fd, buf.as_mut_ptr() as *mut _, buf.len()); }
+            return;
+        }
+
+        let mut buf = [0u8; 4096];
+        let n = unsafe { libc::read(self.inotify_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n <= 0 { return; }
+
+        if let Some(fpath) = &self.file_path {
+            if let Ok(content) = std::fs::read_to_string(fpath) {
+                if let Ok(raw) = content.trim().parse::<f64>() {
+                    let stepped = (raw / self.pipeline.step).round() * self.pipeline.step;
+                    let clamped = stepped.clamp(self.min_val, self.max_val);
+
+                    if (clamped - self.value).abs() > f64::EPSILON {
+                        let dt = self.last_notify_time.elapsed().as_secs_f64();
+                        self.last_notify_val = clamped;
+                        self.last_notify_time = Instant::now();
+
+                        if dt < 0.032 {
+                            // 高频：数据足够密，直接 snap
+                            self.animating = false;
+                            let range = self.max_val - self.min_val;
+                            if range > 0.0 {
+                                self.visual_ratio = reverse_curve(
+                                    (clamped - self.min_val) / range,
+                                    &self.curve_type
+                                );
+                            }
+                            self.pipeline.current_value = clamped;
+                            self.value = clamped;
+                        } else {
+                            // 低频：数据稀疏，插值补帧
+                            self.anim_from = self.value;
+                            self.anim_to = clamped;
+                            self.anim_start = Instant::now();
+                            self.anim_duration = Duration::from_secs_f64(dt.max(0.016));
+                            self.animating = true;
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        if self.inotify_fd >= 0 {
+            unsafe { libc::close(self.inotify_fd); }
+        }
     }
 }
 

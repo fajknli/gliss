@@ -2,9 +2,12 @@ mod app;
 mod pipeline;
 mod output;
 
+use std::os::fd::AsFd;
+use std::os::unix::io::AsRawFd;
 use std::time::Duration;
 use pipeline::Pipeline;
 use output::{FileOutput, CommandOutput};
+use libc::{pollfd, poll, POLLIN};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -63,7 +66,11 @@ fn main() {
                       Box::new(output::MultiOutput { outputs }))
     };
 
-    // 从 files 列表中读取初始值（第一个不含模板的文件）
+    // 提取不带模板的文件路径用于 inotify 监听
+    let watch_file = config.files.iter().find_map(|f| {
+        if f.contains('=') && f.contains('{') { None } else { Some(f.clone()) }
+    });
+
     for entry in &config.files {
         let path = match parse_file_entry(entry) {
             Some((p, _)) => p,
@@ -95,15 +102,35 @@ fn main() {
                 .expect("无法初始化 Wayland");
         let qh = eq.handle();
 
-        let mut ticker = app::Ticker::new(&globals, &qh, config.clone(), pipeline);
+        let mut ticker = app::Ticker::new(&globals, &qh, config.clone(), pipeline, watch_file);
         eq.roundtrip(&mut ticker).unwrap();
         ticker.process();
         eq.flush().unwrap();
 
+        let wayland_fd = conn.as_fd().as_raw_fd();
+        let inotify_fd = ticker.get_inotify_fd();
+
         loop {
-            eq.blocking_dispatch(&mut ticker).unwrap();
+            eq.dispatch_pending(&mut ticker).unwrap();
             ticker.process();
             eq.flush().unwrap();
+
+            let mut fds = vec![
+                pollfd { fd: wayland_fd, events: POLLIN, revents: 0 },
+            ];
+            if inotify_fd >= 0 {
+                fds.push(pollfd { fd: inotify_fd, events: POLLIN, revents: 0 });
+            }
+
+            unsafe { poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 16) };
+
+            if fds[0].revents & POLLIN != 0 {
+                eq.blocking_dispatch(&mut ticker).unwrap();
+            }
+
+            if inotify_fd >= 0 && fds.len() > 1 && fds[1].revents & POLLIN != 0 {
+                ticker.handle_inotify_event();
+            }
         }
     }
 }
@@ -157,7 +184,7 @@ fn parse_args() -> Config {
             "--curve"      => { if let Some(v) = next() { config.curve = v.to_string(); } }
             "--initial"    => { if let Some(v) = next() { config.initial = Some(v.parse().unwrap_or(0.0)); } }
             "--no-ui"      => { config.no_ui = true; }
-            "--no-touch" => { config.touchable = false; }
+            "--no-touch"   => { config.touchable = false; }
             "--width"      => { if let Some(v) = next() { config.width = v.parse().unwrap_or(400); } }
             "--height"     => { if let Some(v) = next() { config.height = v.parse().unwrap_or(32); } }
             "--anchor"     => { if let Some(v) = next() { config.anchor = v.to_string(); } }
@@ -178,7 +205,6 @@ fn parse_args() -> Config {
         i += 1;
     }
 
-    // exec rate 下限保护
     if !config.execs.is_empty() && config.rate < Duration::from_millis(100) {
         config.rate = Duration::from_millis(100);
     }

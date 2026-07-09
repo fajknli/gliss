@@ -203,6 +203,7 @@ dependencies = [
  "cosmic-text",
  "ctrlc",
  "fontdb",
+ "libc",
  "smithay-client-toolkit",
  "wayland-client",
 ]
