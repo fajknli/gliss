@@ -1,5 +1,15 @@
+// output.rs — 完整替换
+
 use std::fs;
 use std::process::{Command, Child};
+
+// ────────────────────── Source ──────────────────────
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source {
+    User,
+    Inotify,
+}
 
 // ────────────────────── 共享模板引擎 ──────────────────────
 
@@ -31,7 +41,7 @@ fn apply_template(template: &str, value: f64, min: f64, max: f64) -> String {
 // ────────────────────── Output trait ──────────────────────
 
 pub trait Output {
-    fn write(&mut self, value: f64);
+    fn write(&mut self, value: f64, source: Source);
 }
 
 // ────────────────────── FileOutput ──────────────────────
@@ -41,16 +51,20 @@ pub struct FileOutput {
     template: Option<String>,
     min: f64,
     max: f64,
+    watched: bool,
 }
 
 impl FileOutput {
-    pub fn new(path: String, template: Option<String>, min: f64, max: f64) -> Self {
-        Self { path, template, min, max }
+    pub fn new(path: String, template: Option<String>, min: f64, max: f64, watched: bool) -> Self {
+        Self { path, template, min, max, watched }
     }
 }
 
 impl Output for FileOutput {
-    fn write(&mut self, value: f64) {
+    fn write(&mut self, value: f64, source: Source) {
+        if self.watched && source == Source::Inotify {
+            return;
+        }
         let content = match &self.template {
             Some(tpl) => apply_template(tpl, value, self.min, self.max),
             None => format_value(value),
@@ -75,7 +89,10 @@ impl CommandOutput {
 }
 
 impl Output for CommandOutput {
-    fn write(&mut self, value: f64) {
+    fn write(&mut self, value: f64, source: Source) {
+        if source == Source::Inotify {
+            return;
+        }
         let cmd_str = apply_template(&self.cmd_template, value, self.min, self.max);
 
         self.children.retain_mut(|c| {
@@ -98,9 +115,9 @@ pub struct MultiOutput {
 }
 
 impl Output for MultiOutput {
-    fn write(&mut self, value: f64) {
+    fn write(&mut self, value: f64, source: Source) {
         for o in &mut self.outputs {
-            o.write(value);
+            o.write(value, source);
         }
     }
 }
@@ -110,5 +127,5 @@ impl Output for MultiOutput {
 pub struct NoopOutput;
 
 impl Output for NoopOutput {
-    fn write(&mut self, _value: f64) {}
+    fn write(&mut self, _value: f64, _source: Source) {}
 }

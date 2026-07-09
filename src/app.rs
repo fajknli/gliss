@@ -24,8 +24,100 @@ use wayland_client::{
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap};
 
+use crate::output::Source;
 use crate::pipeline::Pipeline;
 use crate::Config;
+
+// ────────────────────── 曲线 & 缓动 ──────────────────────
+
+#[derive(Clone, Copy)]
+enum Curve {
+    Linear,
+    Log,
+    Srgb,
+}
+
+impl Curve {
+    fn from_config(s: &str) -> Self {
+        match s {
+            "log" => Curve::Log,
+            "srgb" => Curve::Srgb,
+            _ => Curve::Linear,
+        }
+    }
+
+    fn apply(self, ratio: f64) -> f64 {
+        match self {
+            Curve::Linear => ratio,
+            Curve::Log => ratio.powf(3.0),
+            Curve::Srgb => ratio.powf(2.2),
+        }
+    }
+
+    fn reverse(self, ratio: f64) -> f64 {
+        match self {
+            Curve::Linear => ratio,
+            Curve::Log => ratio.powf(1.0 / 3.0),
+            Curve::Srgb => ratio.powf(1.0 / 2.2),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Easing {
+    Linear,
+    EaseOut,
+    EaseInOut,
+}
+
+impl Easing {
+    fn from_config(s: &str) -> Self {
+        match s {
+            "ease-out" => Easing::EaseOut,
+            "ease-in-out" => Easing::EaseInOut,
+            _ => Easing::Linear,
+        }
+    }
+
+    fn sample(self, t: f64) -> f64 {
+        match self {
+            Easing::Linear => t,
+            Easing::EaseOut => 1.0 - (1.0 - t).powi(2),
+            Easing::EaseInOut => {
+                if t < 0.5 {
+                    2.0 * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+                }
+            }
+        }
+    }
+}
+
+// ────────────────────── 动画状态 ──────────────────────
+
+struct Animation {
+    from: f64,
+    to: f64,
+    start: Instant,
+    duration: Duration,
+    easing: Easing,
+}
+
+impl Animation {
+    fn sample(&self) -> (f64, bool) {
+        let elapsed = self.start.elapsed();
+        let total = self.duration.as_secs_f64();
+        let done = elapsed >= self.duration;
+        let t = if done || total < f64::EPSILON {
+            1.0
+        } else {
+            (elapsed.as_secs_f64() / total).clamp(0.0, 1.0)
+        };
+        let eased = self.easing.sample(t);
+        (self.from + (self.to - self.from) * eased, done)
+    }
+}
 
 // ────────────────────── 标签渲染器 ──────────────────────
 
@@ -178,7 +270,8 @@ pub struct Ticker {
     min_val: f64,
     max_val: f64,
     slider_padding: u32,
-    curve_type: String,
+    curve: Curve,
+    easing: Easing,
     touchable: bool,
     axis_accumulator: f64,
 
@@ -208,13 +301,8 @@ pub struct Ticker {
     bg_color: u32,
     inotify_fd: i32,
     file_path: Option<String>,
-    animating: bool,
-    anim_from: f64,
-    anim_to: f64,
-    anim_start: Instant,
-    anim_duration: Duration,
-    last_notify_val: f64,
-    last_notify_time: Instant,
+    anim: Option<Animation>,
+    last_notify_time: Option<Instant>,
 }
 
 delegate_compositor!(Ticker);
@@ -239,7 +327,9 @@ impl CompositorHandler for Ticker {
         _: &wl_surface::WlSurface, _: u32)
     {
         if !self.persist {
-            if !self.dragging && self.last_input.elapsed() > Duration::from_secs(1) {
+            if !self.dragging && self.anim.is_none()
+                && self.last_input.elapsed() > Duration::from_secs(1)
+            {
                 std::process::exit(0);
             }
             if !self.dragging {
@@ -343,7 +433,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
                         if state.touchable {
                             if button == 0x110 {
                                 state.dragging = true;
-                                state.animating = false;
+                                state.anim = None;
                                 state.last_input = Instant::now();
                                 state.update_value_from_pointer();
                             } else if button == 0x111 {
@@ -360,7 +450,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
                             if button == 0x110 {
                                 state.dragging = false;
                                 state.last_input = Instant::now();
-                                state.pipeline.process_raw(state.value, true);
+                                state.pipeline.process_raw(state.value, true, Source::User);
                                 state.dirty = true;
 
                                 if !state.persist {
@@ -372,7 +462,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
                             } else if button == 0x111 {
                                 state.right_dragging = false;
                                 state.last_input = Instant::now();
-                                state.pipeline.process_raw(state.value, true);
+                                state.pipeline.process_raw(state.value, true, Source::User);
                                 state.dirty = true;
 
                                 if !state.persist {
@@ -398,15 +488,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
                         let direction = if value120 > 0 { -1.0 } else { 1.0 };
                         let steps = (value120 / 120).abs() as f64;
                         let new_raw = state.value + direction * state.pipeline.step * steps;
-                        state.pipeline.process_raw(new_raw, false);
+                        state.pipeline.process_raw(new_raw, false, Source::User);
                         state.value = state.pipeline.current_value;
-                        let range = state.max_val - state.min_val;
-                        if range > 0.0 {
-                            state.visual_ratio = reverse_curve(
-                                (state.value - state.min_val) / range,
-                                &state.curve_type,
-                            );
-                        }
+                        state.sync_visual_ratio();
                         state.dirty = true;
                         state.last_input = Instant::now();
                     }
@@ -420,21 +504,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ticker {
                         while state.axis_accumulator >= threshold {
                             state.axis_accumulator -= threshold;
                             let new_raw = state.value - state.pipeline.step;
-                            state.pipeline.process_raw(new_raw, false);
+                            state.pipeline.process_raw(new_raw, false, Source::User);
                         }
                         while state.axis_accumulator <= -threshold {
                             state.axis_accumulator += threshold;
                             let new_raw = state.value + state.pipeline.step;
-                            state.pipeline.process_raw(new_raw, false);
+                            state.pipeline.process_raw(new_raw, false, Source::User);
                         }
                         state.value = state.pipeline.current_value;
-                        let range = state.max_val - state.min_val;
-                        if range > 0.0 {
-                            state.visual_ratio = reverse_curve(
-                                (state.value - state.min_val) / range,
-                                &state.curve_type,
-                            );
-                        }
+                        state.sync_visual_ratio();
                         state.dirty = true;
                         state.last_input = Instant::now();
                     }
@@ -478,7 +556,7 @@ impl Ticker {
 
         layer.wl_surface().commit();
 
-        // ── 标签（只有 --label 时才初始化渲染器）──
+        // ── 标签 ──
         let label_text = config.label.filter(|l| !l.is_empty());
         let scale = 1.0f32;
 
@@ -488,10 +566,14 @@ impl Ticker {
             (None, 0, None)
         };
 
+        // ── 曲线 & 缓动 ──
+        let curve = Curve::from_config(&config.curve);
+        let easing = Easing::from_config(&config.anim);
+
         // ── 初始值与视觉位置 ──
         let value = pipeline.current_value;
         let visual_ratio = if config.max > config.min {
-            reverse_curve((value - config.min) / (config.max - config.min), &config.curve)
+            curve.reverse((value - config.min) / (config.max - config.min))
         } else { 0.0 };
 
         // ── margin 逻辑 ──
@@ -543,7 +625,8 @@ impl Ticker {
             min_val: config.min,
             max_val: config.max,
             slider_padding: 4,
-            curve_type: config.curve,
+            curve,
+            easing,
             label_height: 0,
             vertical: config.vertical,
             fill_color: config.fill_color,
@@ -570,43 +653,21 @@ impl Ticker {
             scale,
             inotify_fd,
             file_path: watch_file,
-            animating: false,
-            anim_from: 0.0,
-            anim_to: 0.0,
-            anim_start: Instant::now(),
-            anim_duration: Duration::ZERO,
-            last_notify_val: 0.0,
-            last_notify_time: Instant::now(),
+            anim: None,
+            last_notify_time: None,
         }
     }
 
     pub fn process(&mut self) {
-        if self.animating {
-            let elapsed = self.anim_start.elapsed().as_secs_f64();
-            let total = self.anim_duration.as_secs_f64();
-
-            if total > 0.001 {
-                let t = (elapsed / total).clamp(0.0, 1.0);
-                let current = self.anim_from + (self.anim_to - self.anim_from) * t;
-                let clamped = current.clamp(self.min_val, self.max_val);
-
-                self.value = clamped;
-                self.pipeline.current_value = clamped;
-            }
-
-            let range = self.max_val - self.min_val;
-            if range > 0.0 {
-                self.visual_ratio = reverse_curve(
-                    (self.value - self.min_val) / range,
-                    &self.curve_type
-                );
-            }
+        if let Some(a) = self.anim.take() {
+            let (v, done) = a.sample();
+            let value = v.clamp(self.min_val, self.max_val);
+            self.value = value;
+            self.pipeline.current_value = value;
+            self.sync_visual_ratio();
             self.dirty = true;
-
-            if elapsed >= total {
-                self.animating = false;
-                self.value = self.anim_to;
-                self.pipeline.current_value = self.anim_to;
+            if !done {
+                self.anim = Some(a);
             }
         }
 
@@ -639,10 +700,10 @@ impl Ticker {
 
         self.visual_ratio = ratio;
 
-        let curved_ratio = apply_curve(ratio, &self.curve_type);
+        let curved_ratio = self.curve.apply(ratio);
         let raw = self.min_val + curved_ratio * (self.max_val - self.min_val);
 
-        self.pipeline.process_raw(raw, false);
+        self.pipeline.process_raw(raw, false, Source::User);
         self.value = self.pipeline.current_value;
 
         self.dirty = true;
@@ -669,13 +730,22 @@ impl Ticker {
         let new_ratio = (self.drag_start_ratio + delta_ratio).clamp(0.0, 1.0);
         self.visual_ratio = new_ratio;
 
-        let curved_ratio = apply_curve(new_ratio, &self.curve_type);
+        let curved_ratio = self.curve.apply(new_ratio);
         let raw = self.min_val + curved_ratio * (self.max_val - self.min_val);
 
-        self.pipeline.process_raw(raw, false);
+        self.pipeline.process_raw(raw, false, Source::User);
         self.value = self.pipeline.current_value;
 
         self.dirty = true;
+    }
+
+    fn sync_visual_ratio(&mut self) {
+        let range = self.max_val - self.min_val;
+        if range > 0.0 {
+            self.visual_ratio = self.curve.reverse(
+                (self.value - self.min_val) / range,
+            );
+        }
     }
 
     fn render(&mut self) {
@@ -687,7 +757,6 @@ impl Ticker {
         let w = (self.width as f32 * scale) as usize;
         let h = (self.height as f32 * scale) as usize;
 
-        // 先释放旧 buffer，避免同时存在两个 buffer 占用内存
         self.current_buffer = None;
 
         let stride = w * 4;
@@ -802,32 +871,48 @@ impl Ticker {
                     let stepped = (raw / self.pipeline.step).round() * self.pipeline.step;
                     let clamped = stepped.clamp(self.min_val, self.max_val);
 
-                    if (clamped - self.value).abs() > f64::EPSILON {
-                        let dt = self.last_notify_time.elapsed().as_secs_f64();
-                        self.last_notify_val = clamped;
-                        self.last_notify_time = Instant::now();
+                    // 只要有合法输入就更新 last_input，防心跳误杀
+                    self.last_input = Instant::now();
 
-                        if dt < 0.032 {
-                            // 高频：数据足够密，直接 snap
-                            self.animating = false;
-                            let range = self.max_val - self.min_val;
-                            if range > 0.0 {
-                                self.visual_ratio = reverse_curve(
-                                    (clamped - self.min_val) / range,
-                                    &self.curve_type
-                                );
+                    if (clamped - self.value).abs() > f64::EPSILON {
+                        match self.last_notify_time {
+                            None => {
+                                self.anim = None;
+                                self.pipeline.process_raw(clamped, true, Source::Inotify);
+                                self.value = self.pipeline.current_value;
+                                self.sync_visual_ratio();
+                                self.dirty = true;
                             }
-                            self.pipeline.current_value = clamped;
-                            self.value = clamped;
-                        } else {
-                            // 低频：数据稀疏，插值补帧
-                            self.anim_from = self.value;
-                            self.anim_to = clamped;
-                            self.anim_start = Instant::now();
-                            self.anim_duration = Duration::from_secs_f64(dt.max(0.016));
-                            self.animating = true;
+                            Some(prev) => {
+                                let dt = prev.elapsed().as_secs_f64();
+                                if dt < 0.033 {
+                                    self.anim = None;
+                                    self.pipeline.process_raw(clamped, true, Source::Inotify);
+                                    self.value = self.pipeline.current_value;
+                                    self.sync_visual_ratio();
+                                } else {
+                                    let base_dur = Duration::from_secs_f64(
+                                        dt.clamp(0.050, 0.300)
+                                    );
+                                    let dur = if let Some(ref a) = self.anim {
+                                        let elapsed = a.start.elapsed();
+                                        a.duration.saturating_sub(elapsed)
+                                            .max(Duration::from_millis(50))
+                                    } else {
+                                        base_dur
+                                    };
+                                    self.anim = Some(Animation {
+                                        from: self.value,
+                                        to: clamped,
+                                        start: Instant::now(),
+                                        duration: dur,
+                                        easing: self.easing,
+                                    });
+                                }
+                                self.dirty = true;
+                            }
                         }
-                        self.dirty = true;
+                        self.last_notify_time = Some(Instant::now());
                     }
                 }
             }
@@ -843,23 +928,8 @@ impl Drop for Ticker {
     }
 }
 
-// ────────────────────── 曲线函数 ──────────────────────
+// ────────────────────── 滑块填充 ──────────────────────
 
-fn apply_curve(ratio: f64, curve: &str) -> f64 {
-    match curve {
-        "log" => ratio.powf(3.0),
-        "srgb" => ratio.powf(2.2),
-        _ => ratio,
-    }
-}
-
-fn reverse_curve(ratio: f64, curve: &str) -> f64 {
-    match curve {
-        "log" => ratio.powf(1.0 / 3.0),
-        "srgb" => ratio.powf(1.0 / 2.2),
-        _ => ratio,
-    }
-}
 fn fill_slider(canvas: &mut [u8], w: usize, h: usize, stride: usize,
                pad: usize, label_w: usize, label_h: usize, ratio: f64, vertical: bool,
                fill_color: u32, track_color: u32)

@@ -42,13 +42,18 @@ fn main() {
     let config = parse_args();
     ctrlc::set_handler(|| std::process::exit(0)).expect("ctrlc");
 
+    let watch_file = config.files.iter().find_map(|f| {
+        if f.contains('=') && f.contains('{') { None } else { Some(f.clone()) }
+    });
+
     let mut outputs: Vec<Box<dyn output::Output>> = Vec::new();
 
     for entry in &config.files {
         if let Some((path, tpl)) = parse_file_entry(entry) {
-            outputs.push(Box::new(FileOutput::new(path, Some(tpl), config.min, config.max)));
+            outputs.push(Box::new(FileOutput::new(path, Some(tpl), config.min, config.max, false)));
         } else {
-            outputs.push(Box::new(FileOutput::new(entry.clone(), None, config.min, config.max)));
+            let is_watched = watch_file.as_deref() == Some(entry.as_str());
+            outputs.push(Box::new(FileOutput::new(entry.clone(), None, config.min, config.max, is_watched)));
         }
     }
     for cmd in &config.execs {
@@ -66,20 +71,10 @@ fn main() {
                       Box::new(output::MultiOutput { outputs }))
     };
 
-    // 提取不带模板的文件路径用于 inotify 监听
-    let watch_file = config.files.iter().find_map(|f| {
-        if f.contains('=') && f.contains('{') { None } else { Some(f.clone()) }
-    });
-
-    for entry in &config.files {
-        let path = match parse_file_entry(entry) {
-            Some((p, _)) => p,
-            None => entry.clone(),
-        };
-        if let Ok(s) = std::fs::read_to_string(&path) {
+    if let Some(path) = &watch_file {
+        if let Ok(s) = std::fs::read_to_string(path) {
             if let Ok(v) = s.trim().parse::<f64>() {
                 pipeline.current_value = v;
-                break;
             }
         }
     }

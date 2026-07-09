@@ -16,3 +16,9 @@ ctrlc = "3"
 cosmic-text = "0.12"
 fontdb = "0.16"
 libc = "0.2"
+
+[profile.release]
+strip = true
+opt-level = 2
+lto = true
+panic = "abort"
